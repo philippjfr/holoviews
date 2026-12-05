@@ -46,6 +46,59 @@ class Points(Selection2DExpr, Geometry):
     _auto_indexable_1d = True
 
 
+class RasterizedPoints(Points):
+    """RasterizedPoints are Points that are aggregated onto the pixels of
+    the plot each time it is drawn, in the browser or on the server, instead
+    of being aggregated into an Image by an operation in Python.
+
+    They are returned by the rasterize and datashade operations when their
+    ``aggregation`` parameter is set, and are drawn with the
+    DatashaderRenderer from the datashader-bokeh package.
+
+    """
+
+    aggregator = param.Selector(
+        default="count",
+        objects=["count", "sum", "mean", "min", "max", "count_cat"],
+        doc="""
+        The reduction applied to the points in each pixel.""",
+    )
+
+    column = param.String(
+        default=None,
+        allow_None=True,
+        doc="""
+        The dimension the aggregator reduces: the values for sum, mean,
+        min and max, and the categories for count_cat.""",
+    )
+
+    aggregation = param.Selector(
+        default="auto",
+        objects=["auto", "client", "server"],
+        doc="""
+        Where the points are aggregated: 'client' sends them to the browser
+        once and aggregates them there on every pan and zoom, 'server'
+        keeps them in Python and sends an aggregate for each view, and
+        'auto' starts on the server and moves to the browser when the
+        browser reports that it can hold the points.""",
+    )
+
+    shading = param.Dict(
+        default=None,
+        allow_None=True,
+        doc="""
+        The shade parameters (cmap, cnorm, color_key, alpha, min_alpha) of
+        a datashade operation. None shades with the plot's cmap and cnorm
+        options, as for the Image returned by rasterize.""",
+    )
+
+    group = param.String(default="RasterizedPoints", constant=True)
+
+    # The color normalizations and the number of categories the renderer supports.
+    _cnorms = ("linear", "log", "cbrt", "eq_hist")
+    _max_categories = 256
+
+
 class VectorField(Selection2DExpr, Geometry):
     """A VectorField represents a set of vectors in 2D space with an
     associated angle, as well as an optional magnitude and any number

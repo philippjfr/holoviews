@@ -14,7 +14,9 @@ from param.parameterized import bothmethod
 from ..core import (
     CompositeOverlay,
     Dimension,
+    DynamicMap,
     Element,
+    HoloMap,
     NdOverlay,
     Operation,
     Overlay,
@@ -49,6 +51,7 @@ from ..element import (
     Points,
     Polygons,
     QuadMesh,
+    RasterizedPoints,
     Rectangles,
     Scatter,
     Segments,
@@ -1690,6 +1693,19 @@ class geometry_rasterize(LineAggregationOperation):
             return NdOverlay(layers, kdims=[element.get_dimension(agg_fn.column)])
 
 
+def _skip_rasterized(predicate):
+    """A map predicate like ``predicate`` that never matches RasterizedPoints."""
+
+    def matches(element):
+        if isinstance(element, RasterizedPoints):
+            return False
+        if isinstance(predicate, type):
+            return isinstance(element, predicate)
+        return predicate(element)
+
+    return matches
+
+
 class rasterize(AggregationOperation):
     """Rasterize is a high-level operation that will rasterize any
     Element or combination of Elements, aggregating them with the supplied
@@ -1721,6 +1737,24 @@ class rasterize(AggregationOperation):
         doc="""
         The interpolation method to apply during rasterization.
         Default depends on element type""",
+    )
+
+    aggregation = param.Selector(
+        default=None,
+        objects=[None, "auto", "client", "server"],
+        doc="""
+        Where Points and Scatter are aggregated. None aggregates them in
+        Python into an Image, again on every pan and zoom. 'client',
+        'server' and 'auto' return RasterizedPoints instead, which the
+        bokeh backend aggregates for each view with the DatashaderRenderer
+        of the datashader-bokeh package: 'client' sends the points to the
+        browser once and aggregates them there, 'server' aggregates in
+        Python and sends only the aggregate, and 'auto' starts on the
+        server and moves to the browser when the browser reports that it
+        can hold the points. Reductions and elements the renderer does not
+        support (anything but count, sum, mean, min, max and count_cat of
+        Points and Scatter) are aggregated as with None; with 'client'
+        they raise an error instead.""",
     )
 
     _transforms = [
@@ -1764,7 +1798,116 @@ class rasterize(AggregationOperation):
         inst.__instance_kwargs = {k: v for k, v in params.items() if k in kwargs}
         return inst
 
+    def __call__(self, element, **kwargs):
+        p = param.ParamOverrides(self, kwargs, allow_extra_keywords=True)
+        if p.aggregation is not None:
+            reason = self._undeferred(element, p)
+            if reason is None and "streams" not in kwargs:
+                # The renderer aggregates each view itself, so the plot's
+                # ranges and size do not need to stream back to the operation.
+                kwargs["streams"] = []
+            elif reason is not None and p.aggregation == "client":
+                raise ValueError(
+                    f"aggregation='client' cannot aggregate in the browser: {reason}."
+                )
+        return super().__call__(element, **kwargs)
+
+    def _undeferred(self, obj, p):
+        """Why some element of obj does not become RasterizedPoints, or None.
+        A DynamicMap that has not been evaluated yet is assumed to.
+        """
+        if isinstance(obj, DynamicMap) and not obj.data:
+            return None
+        if isinstance(obj, HoloMap):
+            obj = obj.last
+        elements = list(obj) if isinstance(obj, Overlay) else [obj]
+        for el in elements:
+            reason = self._unsupported(el, p)
+            if reason is not None:
+                return reason
+        return None
+
+    @staticmethod
+    def _renderer_reduction(agg):
+        """The DatashaderRenderer reduction and column for a datashader
+        reduction, or (None, None) if the renderer has no equivalent.
+        """
+        if isinstance(agg, rd.by):
+            if type(agg.reduction) is rd.count and agg.reduction.column is None:
+                return "count_cat", agg.cat_column
+        elif type(agg) is rd.count:
+            if agg.column is None:
+                return "count", None
+        else:
+            for name in ("sum", "mean", "min", "max"):
+                if type(agg) is getattr(rd, name):
+                    return name, agg.column
+        return None, None
+
+    def _reduction(self, element, p):
+        agg = p.aggregator
+        agg = rd.count() if agg in ("default", None) else agg
+        return self._renderer_reduction(self._get_aggregator(element, agg))
+
+    def _unsupported(self, element, p):
+        """Why the renderer cannot aggregate and shade element, or None."""
+        if not isinstance(element, (Points, Scatter)) or isinstance(element, RasterizedPoints):
+            return f"{type(element).__name__} is not supported"
+        if "spatialpandas" in element.interface.datatype:
+            return "spatialpandas geometries are not supported"
+        if p.selector is not None:
+            return "a selector is not supported"
+        reduction, column = self._reduction(element, p)
+        if reduction is None:
+            return f"the {p.aggregator!r} aggregator is not supported"
+        if reduction == "count_cat":
+            ncat = len(element.dimension_values(column, expanded=False))
+            if ncat > RasterizedPoints._max_categories:
+                return f"count_cat of more than {RasterizedPoints._max_categories} categories is not supported"
+        return self._unsupported_shading(p)
+
+    def _unsupported_shading(self, p):
+        """Why the renderer cannot shade like this operation, or None."""
+        return None
+
+    def _rasterize_points(self, element):
+        """RasterizedPoints for Points or Scatter, or the element unchanged
+        if the renderer cannot aggregate it.
+        """
+        if isinstance(element, RasterizedPoints):
+            return element
+        reason = self._unsupported(element, self.p)
+        if reason is not None:
+            if self.p.aggregation == "client":
+                raise ValueError(
+                    f"aggregation='client' cannot aggregate in the browser: {reason}."
+                )
+            return element
+        reduction, column = self._reduction(element, self.p)
+        if isinstance(element, Scatter):
+            kdims, vdims = [element.kdims[0], element.vdims[0]], element.vdims[1:]
+        else:
+            kdims, vdims = element.kdims, element.vdims
+        return element.clone(
+            kdims=kdims,
+            vdims=vdims,
+            new_type=RasterizedPoints,
+            aggregator=reduction,
+            column=column,
+            aggregation=self.p.aggregation,
+        )
+
     def _process(self, element, key=None):
+        if self.p.aggregation is not None:
+            if isinstance(element, Overlay):
+                element = element.clone(
+                    [(k, self._rasterize_points(el)) for k, el in element.items()]
+                )
+            else:
+                element = self._rasterize_points(element)
+            if isinstance(element, RasterizedPoints):
+                return element
+
         # Potentially needs traverse to find element types first?
         all_allowed_kws = set()
         all_supplied_kws = set()
@@ -1796,10 +1939,12 @@ class rasterize(AggregationOperation):
                 **{k: v for k, v in extended_kws.items() if k in transform.param}
             )
             op._precomputed = self._precomputed
+            if self.p.aggregation is not None:
+                predicate = _skip_rasterized(predicate)
             element = element.map(op, predicate)
             self._precomputed = op._precomputed
 
-        unused_params = list(all_supplied_kws - all_allowed_kws)
+        unused_params = list(all_supplied_kws - all_allowed_kws - {"aggregation"})
         if unused_params:
             self.param.warning(
                 "Parameter(s) [{}] not consumed by any element rasterizer.".format(
@@ -1818,8 +1963,55 @@ class datashade(rasterize, shade):
 
     """
 
+    def _unsupported_shading(self, p):
+        if not isinstance(p.cnorm, str) or p.cnorm not in RasterizedPoints._cnorms:
+            return f"cnorm={p.cnorm!r} is not supported"
+        if p.clims:
+            return "clims are not supported"
+        if isinstance(p.cmap, dict) or (isinstance(p.cmap, str) and self._single_color(p.cmap)):
+            return f"cmap={p.cmap!r} is not supported"
+        return None
+
+    @staticmethod
+    def _single_color(cmap):
+        from datashader.colors import color_lookup
+
+        return cmap.startswith("#") or cmap in color_lookup
+
+    def _shading(self):
+        """The shade parameters as RasterizedPoints.shading, with the cmap
+        resolved to a list of colors as shade resolves it.
+        """
+        cmap = self.p.cmap
+        if not cmap:
+            cmap = None
+        elif isinstance(cmap, str):
+            from ..plotting.util import process_cmap
+
+            cmap = process_cmap(cmap)
+        elif isinstance(cmap, Callable):
+            cmap = [self.rgb2hex(cmap(s)) for s in np.linspace(0, 1, 256)]
+        else:
+            cmap = list(cmap)
+        return dict(
+            cmap=cmap,
+            cnorm=self.p.cnorm,
+            color_key=self.p.color_key,
+            alpha=self.p.alpha,
+            min_alpha=self.p.min_alpha,
+        )
+
+    def _shade_rasterized(self, element, key=None):
+        if isinstance(element, RasterizedPoints):
+            return element.clone(shading=self._shading())
+        if isinstance(element, Overlay):
+            return element.map(partial(self._shade_rasterized, key=key), [Element])
+        return shade._process(self, element, key)
+
     def _process(self, element, key=None):
         agg = rasterize._process(self, element, key)
+        if self.p.aggregation is not None:
+            return self._shade_rasterized(agg, key)
         shaded = shade._process(self, agg, key)
         return shaded
 

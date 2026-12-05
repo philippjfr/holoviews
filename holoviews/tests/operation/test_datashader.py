@@ -12,7 +12,7 @@ import pytest
 import holoviews as hv
 from holoviews.core.util.dependencies import PANDAS_GE_3_0_0
 from holoviews.operation import apply_when
-from holoviews.streams import RangeXY, Tap
+from holoviews.streams import PlotSize, RangeXY, Tap
 from holoviews.testing import assert_data_equal, assert_element_equal
 
 from .._deps import dd, dd_skip, ds, pa_skip, pl, pl_skip, spd, spd_skip, xr
@@ -2183,3 +2183,121 @@ def test_wide_data_lines(aggregator):
     res = rasterize(overlay, dynamic=False, width=3, height=3, aggregator=aggregator)
     arr = np.array([[1, np.nan, 1], [np.nan, 2, np.nan], [1, np.nan, 1]])
     assert_data_equal(res.dimension_values(2, flat=False), arr)
+
+
+@pytest.mark.parametrize(
+    ("aggregator", "expected"),
+    [
+        ("default", ("count", None)),
+        ("count", ("count", None)),
+        ("mean", ("mean", "s")),
+        (ds.sum("val"), ("sum", "val")),
+        (ds.min("val"), ("min", "val")),
+        (ds.max("val"), ("max", "val")),
+        (ds.count_cat("cat"), ("count_cat", "cat")),
+        (ds.by("cat"), ("count_cat", "cat")),
+    ],
+)
+@pytest.mark.parametrize("aggregation", ["auto", "client", "server"])
+def test_rasterize_aggregation_returns_rasterized_points(
+    point_plot, aggregator, expected, aggregation
+):
+    result = rasterize(point_plot, aggregator=aggregator, aggregation=aggregation)
+    assert isinstance(result, hv.RasterizedPoints)
+    assert (result.aggregator, result.column) == expected
+    assert result.aggregation == aggregation
+    assert result.shading is None
+    assert result.data is point_plot.data
+    assert result.kdims == point_plot.kdims
+    assert result.vdims == point_plot.vdims
+
+
+def test_rasterize_aggregation_scatter_uses_first_vdim_as_y(point_data):
+    scatter = hv.Scatter(point_data, "x", ["y", "val"])
+    result = rasterize(scatter, aggregator=ds.mean("val"), aggregation="auto")
+    assert isinstance(result, hv.RasterizedPoints)
+    assert [d.name for d in result.kdims] == ["x", "y"]
+    assert [d.name for d in result.vdims] == ["val"]
+    assert result.column == "val"
+
+
+def test_rasterize_aggregation_dynamic_map_has_no_range_streams(point_plot):
+    calls = []
+
+    def callback():
+        calls.append(1)
+        return point_plot
+
+    dmap = rasterize(hv.DynamicMap(callback), aggregation="client")
+    assert isinstance(dmap, hv.DynamicMap)
+    assert dmap.streams == []
+    assert isinstance(dmap[()], hv.RasterizedPoints)
+
+
+@pytest.mark.parametrize("aggregator", ["std", "var", ds.count("val"), ds.first("val")])
+def test_rasterize_aggregation_unsupported_aggregator_falls_back(point_plot, aggregator):
+    result = rasterize(point_plot, aggregator=aggregator, aggregation="auto", dynamic=False)
+    assert isinstance(result, hv.Image)
+    dmap = rasterize(point_plot, aggregator=aggregator, aggregation="auto")
+    assert {type(s) for s in dmap.streams} == {PlotSize, RangeXY}
+
+
+def test_rasterize_aggregation_client_unsupported_raises(point_plot):
+    with pytest.raises(ValueError, match="aggregation='client'"):
+        rasterize(point_plot, aggregator="std", aggregation="client")
+    with pytest.raises(ValueError, match="aggregation='client'"):
+        rasterize(hv.Curve([1, 2, 3]), aggregation="client")
+
+
+def test_rasterize_aggregation_selector_falls_back(point_plot):
+    result = rasterize(point_plot, selector=ds.first("val"), aggregation="auto", dynamic=False)
+    assert not isinstance(result, hv.RasterizedPoints)
+
+
+def test_rasterize_aggregation_overlay(point_plot):
+    overlay = rasterize(point_plot * hv.Curve([1, 2, 3]), aggregation="auto", dynamic=False)
+    assert isinstance(overlay.get(0), hv.RasterizedPoints)
+    assert isinstance(overlay.get(1), hv.Image)
+    # The curve still needs the plot's ranges and size.
+    dmap = rasterize(point_plot * hv.Curve([1, 2, 3]), aggregation="auto")
+    assert dmap.streams
+
+
+def test_rasterize_without_aggregation_unchanged(point_plot):
+    assert isinstance(rasterize(point_plot, dynamic=False), hv.Image)
+
+
+def test_datashade_aggregation_sets_shading(point_plot):
+    result = datashade(
+        point_plot, aggregation="client", cmap="fire", cnorm="log", min_alpha=10, alpha=200
+    )
+    assert isinstance(result, hv.RasterizedPoints)
+    assert result.shading["cnorm"] == "log"
+    assert result.shading["cmap"] == list(cc.fire)
+    assert (result.shading["alpha"], result.shading["min_alpha"]) == (200, 10)
+
+
+def test_datashade_aggregation_default_cmap(point_plot):
+    result = datashade(point_plot, aggregation="auto")
+    assert result.shading["cmap"] is None
+    assert result.shading["cnorm"] == "eq_hist"
+
+
+def test_datashade_aggregation_callable_cmap(point_plot):
+    result = datashade(point_plot, aggregation="auto", cmap=lambda v: (v, 0, 1 - v))
+    assert len(result.shading["cmap"]) == 256
+    assert result.shading["cmap"][0] == "#0000ff"
+
+
+@pytest.mark.parametrize("params", [{"cnorm": "linear", "clims": (0, 1)}, {"cmap": "red"}])
+def test_datashade_aggregation_unsupported_shading_falls_back(point_plot, params):
+    result = datashade(point_plot, aggregation="auto", dynamic=False, **params)
+    assert isinstance(result, hv.RGB)
+
+
+def test_rasterize_aggregation_too_many_categories_falls_back(point_data):
+    point_data = point_data.assign(cat=np.arange(len(point_data)) % 300)
+    result = rasterize(
+        hv.Points(point_data), aggregator=ds.count_cat("cat"), aggregation="auto", dynamic=False
+    )
+    assert not isinstance(result, hv.RasterizedPoints)

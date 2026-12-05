@@ -33,7 +33,7 @@ from .chart import (
     Waterfall,
 )
 from .chart3d import Path3D, Scatter3D, Surface, TriSurface
-from .geom import Geometry, Points, Rectangles, Segments, VectorField
+from .geom import Geometry, Points, RasterizedPoints, Rectangles, Segments, VectorField
 from .graphs import (
     Chord,
     EdgePaths,
@@ -200,6 +200,7 @@ __all__ = [
     "Polygons",
     "QuadMesh",
     "Raster",
+    "RasterizedPoints",
     "Rectangles",
     "Sankey",
     "Scatter",

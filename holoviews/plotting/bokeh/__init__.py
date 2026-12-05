@@ -54,6 +54,7 @@ from ...element import (
     Polygons,
     QuadMesh,
     Raster,
+    RasterizedPoints,
     Rectangles,
     Sankey,
     Scatter,
@@ -115,6 +116,7 @@ from .links import LinkCallback  # noqa: F401
 from .path import ContourPlot, DendrogramPlot, PathPlot, PolygonPlot
 from .plot import AdjointLayoutPlot, GridPlot, LayoutPlot
 from .raster import HSVPlot, ImageStackPlot, QuadMeshPlot, RasterPlot, RGBPlot
+from .rasterized import RasterizedPointsPlot
 from .renderer import BokehRenderer
 from .sankey import SankeyPlot
 from .stats import BivariatePlot, BoxWhiskerPlot, DistributionPlot, ViolinPlot
@@ -141,6 +143,7 @@ associations = {
     Waterfall: WaterfallPlot,
     Donut: DonutPlot,
     Points: PointPlot,
+    RasterizedPoints: RasterizedPointsPlot,
     Scatter: PointPlot,
     ErrorBars: ErrorPlot,
     Spread: SpreadPlot,
@@ -301,6 +304,7 @@ options.Rectangles = Options("style", line_color="black")
 
 # Rasters
 options.Image = Options("style", cmap=config.default_gridded_cmap)
+options.RasterizedPoints = Options("style", cmap=config.default_gridded_cmap)
 options.Raster = Options("style", cmap=config.default_gridded_cmap)
 options.QuadMesh = Options("style", cmap=config.default_gridded_cmap, line_alpha=0)
 options.HeatMap = Options(
